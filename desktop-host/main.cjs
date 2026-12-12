@@ -1,13 +1,21 @@
-const { app, BrowserWindow, ipcMain, protocol, Menu, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, Menu, Notification, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const aiSupervisor = require('./aiSupervisor.cjs');
+const phoneCam = require('./phoneCamServer.cjs');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const BUILD_DIR = path.join(PROJECT_ROOT, 'build');
-const THEMES_DIR = path.join(PROJECT_ROOT, 'static', 'themes');
-const ICON_PATH = path.join(PROJECT_ROOT, 'src-tauri', 'icons', 'icon.ico');
+const BUILD_THEMES_DIR = path.join(BUILD_DIR, 'themes');
+const STATIC_THEMES_DIR = path.join(PROJECT_ROOT, 'static', 'themes');
+const ICON_PATH = path.join(__dirname, 'icon.ico');
 const LOG_FILE = path.join(PROJECT_ROOT, 'desktop-host', 'runtime.log');
 const CAPTURE_DIR = process.env.POMO_CAPTURE_DIR || '';
+
+function resolveThemesDir() {
+  if (fs.existsSync(BUILD_THEMES_DIR)) return BUILD_THEMES_DIR;
+  return STATIC_THEMES_DIR;
+}
 
 function writeLog(msg) {
   try {
@@ -96,6 +104,12 @@ const DEFAULT_SETTINGS = {
   local_shortcut_volume_up: '',
   local_shortcut_mute: '',
   local_shortcut_fullscreen: '',
+  ai_api_base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  ai_api_key: '',
+  ai_model: 'gemini-2.5-flash',
+  ai_interval_secs: 30,
+  ai_study_goal: '',
+  ai_camera_source: 'local',
 };
 
 let store = {
@@ -107,16 +121,13 @@ let store = {
 function loadStore() {
   try {
     if (fs.existsSync(STORE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+      const raw = fs.readFileSync(STORE_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         store.settings = {
           ...DEFAULT_SETTINGS,
           ...(parsed.settings || {}),
           language: 'zh',
-          notifications_enabled: true,
-          short_breaks_enabled: false,
-          long_breaks_enabled: false,
-          volume: 0.85,
         };
         if (typeof parsed.settings?.always_on_top === 'boolean') {
           store.settings.always_on_top = parsed.settings.always_on_top;
@@ -126,15 +137,37 @@ function loadStore() {
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    writeLog(`loadStore error: ${err?.message || err}`);
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = path.join(
+          path.dirname(STORE_PATH),
+          `pomotroid-custom-store.corrupt.${stamp}.json`
+        );
+        fs.copyFileSync(STORE_PATH, backupPath);
+        writeLog(`Backed up corrupt store to ${backupPath}`);
+      }
+    } catch (backupErr) {
+      writeLog(`Backup corrupt store failed: ${backupErr?.message || backupErr}`);
+    }
+  }
 }
 
 function saveStore() {
   if (CAPTURE_DIR) return; // do not mutate real store during visual self-test captures
+  const tmpPath = `${STORE_PATH}.tmp`;
   try {
     fs.mkdirSync(path.dirname(STORE_PATH), { recursive: true });
-    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf8');
-  } catch {}
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmpPath, STORE_PATH);
+  } catch (err) {
+    writeLog(`saveStore error: ${err?.message || err}`);
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
 }
 
 function ensureDay(key) {
@@ -167,17 +200,20 @@ function ensureDay(key) {
 
 function loadThemes() {
   const list = [];
+  const themesDir = resolveThemesDir();
   try {
-    const files = fs.readdirSync(THEMES_DIR).filter((f) => f.endsWith('.json'));
+    const files = fs.readdirSync(themesDir).filter((f) => f.endsWith('.json'));
     for (const file of files) {
       try {
-        const raw = JSON.parse(fs.readFileSync(path.join(THEMES_DIR, file), 'utf8'));
+        const raw = JSON.parse(fs.readFileSync(path.join(themesDir, file), 'utf8'));
         if (raw && raw.name && raw.colors) {
           list.push({ name: raw.name, colors: raw.colors, is_custom: false });
         }
       } catch {}
     }
-  } catch {}
+  } catch (err) {
+    writeLog(`loadThemes error: ${err?.message || err}`);
+  }
   list.sort((a, b) => a.name.localeCompare(b.name));
   return list;
 }
@@ -207,6 +243,8 @@ function applyAlwaysOnTop(flag) {
 }
 
 // --- Focus Timer Engine ---
+const BREAK_DURATION_SECS = 15 * 60;
+
 let timer = {
   round_type: 'work',
   previous_round_type: '',
@@ -214,6 +252,7 @@ let timer = {
   total_secs: 25 * 60,
   is_running: false,
   is_paused: false,
+  is_ringing: false,
   work_round_number: 1,
   work_rounds_total: 1,
   session_work_count: 1,
@@ -222,26 +261,73 @@ let timer = {
 let tickHandle = null;
 let segmentStartMs = null;
 let segmentElapsedSecs = 0;
+let segmentNote = '';
+let segmentDateKey = null;
 let unsavedTicks = 0;
 
 function snapshot() {
   return { ...timer };
 }
 
-function flushActiveSegment(minSecs = 60) {
+function stopRinging(notifyRenderer = true) {
+  const wasRinging = timer.is_ringing;
+  timer.is_ringing = false;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.flashFrame(false);
+  }
+  if (notifyRenderer && wasRinging) {
+    broadcast('audio:stop', null);
+  }
+  if (wasRinging) {
+    broadcast('alarm:state', { ringing: false });
+  }
+  return wasRinging;
+}
+
+function flushActiveSegment(minSecs = 15, overrideDateKey = null) {
+  let flushed = false;
   if (segmentStartMs !== null && segmentElapsedSecs >= minSecs) {
     const endMs = Date.now();
-    const key = todayKey(new Date(endMs));
+    const key = overrideDateKey || segmentDateKey || todayKey(new Date(endMs));
     const dayRec = ensureDay(key);
     dayRec.sessions.push({
       start: segmentStartMs,
       end: endMs,
       secs: segmentElapsedSecs,
+      note: segmentNote || '',
     });
     saveStore();
+    flushed = true;
   }
   segmentStartMs = null;
   segmentElapsedSecs = 0;
+  segmentNote = '';
+  segmentDateKey = null;
+  return flushed;
+}
+
+function recordFocusSecond(now, defaultNote = '') {
+  const key = todayKey(now);
+  if (segmentStartMs !== null && segmentDateKey && segmentDateKey !== key) {
+    // Crossed midnight (00:00): split segment cleanly so yesterday & today stats stay consistent
+    const prevNote = segmentNote;
+    flushActiveSegment(1, segmentDateKey);
+    segmentStartMs = now.getTime();
+    segmentElapsedSecs = 0;
+    segmentDateKey = key;
+    segmentNote = prevNote || defaultNote;
+  } else if (segmentStartMs === null) {
+    segmentStartMs = now.getTime();
+    segmentElapsedSecs = 0;
+    segmentDateKey = key;
+    segmentNote = defaultNote;
+  }
+
+  segmentElapsedSecs += 1;
+  const dayRec = ensureDay(key);
+  dayRec.secs += 1;
+  dayRec.byHourSecs[now.getHours()] = (dayRec.byHourSecs[now.getHours()] || 0) + 1;
+  return dayRec;
 }
 
 function stopTickLoop() {
@@ -253,55 +339,195 @@ function stopTickLoop() {
 
 function startTickLoop() {
   stopTickLoop();
-  if (segmentStartMs === null) {
-    segmentStartMs = Date.now();
+  if (timer.round_type === 'work' && segmentStartMs === null) {
+    const now = new Date();
+    segmentStartMs = now.getTime();
     segmentElapsedSecs = 0;
+    segmentDateKey = todayKey(now);
+    segmentNote = '';
   }
   tickHandle = setInterval(() => {
     if (!timer.is_running) return;
     timer.elapsed_secs += 1;
-    segmentElapsedSecs += 1;
 
-    const now = new Date();
-    const key = todayKey(now);
-    const dayRec = ensureDay(key);
-    dayRec.secs += 1;
-    dayRec.byHourSecs[now.getHours()] = (dayRec.byHourSecs[now.getHours()] || 0) + 1;
-    unsavedTicks += 1;
+    const isWork = timer.round_type === 'work';
+    let dayRec = null;
+    if (isWork) {
+      dayRec = recordFocusSecond(new Date(), '');
+      unsavedTicks += 1;
+    }
 
     if (timer.elapsed_secs >= timer.total_secs) {
       stopTickLoop();
-      dayRec.rounds = (dayRec.rounds || 0) + 1;
-      flushActiveSegment(1);
-      saveStore();
-      unsavedTicks = 0;
+      const completedType = timer.round_type;
+      if (isWork && dayRec) {
+        dayRec.rounds = (dayRec.rounds || 0) + 1;
+        flushActiveSegment(1);
+        saveStore();
+        unsavedTicks = 0;
+        timer.session_work_count += 1;
+      }
 
       timer.is_running = false;
       timer.is_paused = false;
       timer.elapsed_secs = 0;
-      timer.previous_round_type = 'work';
-      timer.session_work_count += 1;
+      timer.previous_round_type = completedType;
+      timer.round_type = 'work';
+      timer.total_secs = store.settings.time_work_secs || 25 * 60;
+      timer.is_ringing = true;
+
+      const soundFile =
+        completedType === 'short-break' ? '/audio/alert-short-break.mp3' : '/audio/alert-work.mp3';
 
       if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.flashFrame(true);
         mainWindow.webContents.send('host:event', {
           event: 'audio:alert',
-          payload: { volume: store.settings.volume },
+          payload: { volume: store.settings.volume, sound: soundFile, repeats: 6, gapMs: 450 },
         });
       }
+      broadcast('alarm:state', { ringing: true });
       broadcast('timer:round-change', snapshot());
-      broadcast('stats:updated', null);
+      if (isWork) {
+        broadcast('stats:updated', null);
+      }
     } else {
       broadcast('timer:tick', {
         elapsed_secs: timer.elapsed_secs,
         total_secs: timer.total_secs,
       });
-      if (unsavedTicks >= 15) {
+      if (isWork && unsavedTicks >= 15) {
         saveStore();
         unsavedTicks = 0;
         broadcast('stats:updated', null);
       }
     }
   }, 1000);
+}
+
+// --- AI Supervision Forward-Timer Engine ---
+let supervise = {
+  active: false,
+  status: 'idle', // 'idle' | 'studying' | 'away' | 'distracted' | 'paused_manual'
+  elapsed_secs: 0,
+  last_reason: '',
+  last_check_ms: 0,
+  distract_streak: 0,
+  away_streak: 0,
+  alarm_active: false,
+  screen_checked: false,
+  last_error: '',
+};
+
+let superviseTickHandle = null;
+let superviseUnsavedTicks = 0;
+let superviseSessionId = 0;
+let superviseAnalyzing = false;
+let superviseAbortController = null;
+
+function superviseSnapshot() {
+  return { ...supervise };
+}
+
+function broadcastSupervise() {
+  broadcast('supervise:state', superviseSnapshot());
+}
+
+function stopSuperviseTickLoop() {
+  if (superviseTickHandle) {
+    clearInterval(superviseTickHandle);
+    superviseTickHandle = null;
+  }
+}
+
+function getDefaultSuperviseNote() {
+  const goal = String(store.settings.ai_study_goal || '').trim();
+  return goal ? `AI 监督 · ${goal}` : 'AI 监督';
+}
+
+function startSuperviseTickLoop() {
+  stopSuperviseTickLoop();
+  if (segmentStartMs === null) {
+    const now = new Date();
+    segmentStartMs = now.getTime();
+    segmentElapsedSecs = 0;
+    segmentDateKey = todayKey(now);
+    segmentNote = getDefaultSuperviseNote();
+  }
+  superviseTickHandle = setInterval(() => {
+    if (!supervise.active || supervise.status !== 'studying' || supervise.alarm_active) return;
+    supervise.elapsed_secs += 1;
+    recordFocusSecond(new Date(), getDefaultSuperviseNote());
+    superviseUnsavedTicks += 1;
+
+    broadcastSupervise();
+    if (superviseUnsavedTicks >= 15) {
+      saveStore();
+      superviseUnsavedTicks = 0;
+      broadcast('stats:updated', null);
+    }
+  }, 1000);
+}
+
+function stopSuperviseAlarm() {
+  const wasActive = supervise.alarm_active;
+  supervise.alarm_active = false;
+  if (wasActive) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.flashFrame(false);
+    }
+    broadcast('audio:stop', null);
+  }
+}
+
+function stopSuperviseSession() {
+  if (!supervise.active && !supervise.alarm_active && !superviseAnalyzing) return;
+  superviseSessionId += 1;
+  if (superviseAbortController) {
+    try {
+      superviseAbortController.abort();
+    } catch {}
+    superviseAbortController = null;
+  }
+  superviseAnalyzing = false;
+  stopSuperviseAlarm();
+  stopSuperviseTickLoop();
+  const flushed = flushActiveSegment(15);
+  if (!flushed && superviseUnsavedTicks > 0) {
+    saveStore();
+  }
+  superviseUnsavedTicks = 0;
+  supervise = {
+    active: false,
+    status: 'idle',
+    elapsed_secs: 0,
+    last_reason: '',
+    last_check_ms: 0,
+    distract_streak: 0,
+    away_streak: 0,
+    alarm_active: false,
+    screen_checked: false,
+    last_error: '',
+  };
+  broadcastSupervise();
+  broadcast('stats:updated', null);
+}
+
+function resetPomodoroToIdle() {
+  stopRinging(true);
+  stopTickLoop();
+  if (timer.round_type === 'work') {
+    const flushed = flushActiveSegment(15);
+    if (!flushed && unsavedTicks > 0) {
+      saveStore();
+    }
+    unsavedTicks = 0;
+  }
+  timer.round_type = 'work';
+  timer.total_secs = store.settings.time_work_secs || 25 * 60;
+  timer.is_running = false;
+  timer.is_paused = false;
+  timer.elapsed_secs = 0;
 }
 
 // --- Statistics Computation ---
@@ -347,12 +573,18 @@ function getDetailedStats() {
   const focusSecs = Math.floor(t.secs || 0);
   const focusMins = Math.floor(focusSecs / 60);
 
-  const sessions = [...(t.sessions || [])];
-  if (segmentStartMs !== null && segmentElapsedSecs >= 60) {
+  const sessions = (t.sessions || []).map((s) => ({
+    start: s.start,
+    end: s.end,
+    secs: s.secs,
+    note: s.note || '',
+  }));
+  if (segmentStartMs !== null && segmentElapsedSecs >= 15 && (!segmentDateKey || segmentDateKey === tKey)) {
     sessions.push({
       start: segmentStartMs,
       end: Date.now(),
       secs: segmentElapsedSecs,
+      note: segmentNote || '',
     });
   }
 
@@ -462,6 +694,11 @@ function createMainWindow() {
   mainWindow.on('maximize', sendResize);
   mainWindow.on('unmaximize', sendResize);
   mainWindow.on('resize', sendResize);
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.flashFrame(false);
+    }
+  });
 
   mainWindow.on('closed', () => {
     flushActiveSegment(60);
@@ -484,7 +721,7 @@ function openSettingsWindow() {
 
   settingsWindow = new BrowserWindow({
     width: 480,
-    height: 500,
+    height: 560,
     frame: false,
     show: false,
     resizable: false,
@@ -636,14 +873,23 @@ ipcMain.handle('pomo:invoke', (_event, cmd, args) => {
       return snapshot();
 
     case 'timer_toggle':
+      if (supervise.active) {
+        stopSuperviseSession();
+      }
+      if (timer.is_ringing) {
+        stopRinging(true);
+        return;
+      }
       if (timer.is_running) {
         timer.is_running = false;
         timer.is_paused = true;
         stopTickLoop();
-        flushActiveSegment(60);
-        saveStore();
+        if (timer.round_type === 'work' && unsavedTicks > 0) {
+          saveStore();
+          unsavedTicks = 0;
+          broadcast('stats:updated', null);
+        }
         broadcast('timer:paused', { elapsed_secs: timer.elapsed_secs });
-        broadcast('stats:updated', null);
       } else {
         timer.is_running = true;
         timer.is_paused = false;
@@ -652,30 +898,53 @@ ipcMain.handle('pomo:invoke', (_event, cmd, args) => {
       }
       return;
 
+    case 'timer_start_break': {
+      if (supervise.active) {
+        stopSuperviseSession();
+      }
+      resetPomodoroToIdle();
+      timer.round_type = 'short-break';
+      timer.total_secs = BREAK_DURATION_SECS;
+      timer.elapsed_secs = 0;
+      timer.is_running = true;
+      timer.is_paused = false;
+      startTickLoop();
+      const snap = snapshot();
+      broadcast('timer:reset', snap);
+      broadcast('stats:updated', null);
+      return snap;
+    }
+
+    case 'alarm_finished':
+      stopRinging(false);
+      if (supervise.alarm_active) {
+        stopSuperviseAlarm();
+        broadcastSupervise();
+      }
+      return;
+
     case 'timer_reset':
     case 'timer_restart_round':
-      stopTickLoop();
-      flushActiveSegment(60);
-      saveStore();
-      timer.is_running = false;
-      timer.is_paused = false;
-      timer.elapsed_secs = 0;
+      if (supervise.active) {
+        stopSuperviseSession();
+      }
+      resetPomodoroToIdle();
       broadcast('timer:reset', snapshot());
       broadcast('stats:updated', null);
       return;
 
     case 'timer_set_minutes': {
+      if (supervise.active) {
+        stopSuperviseSession();
+      }
       const mins = Math.max(1, Math.min(180, Math.round(Number(args.minutes) || 25)));
-      stopTickLoop();
-      flushActiveSegment(60);
+      resetPomodoroToIdle();
       store.settings.time_work_secs = mins * 60;
       timer.total_secs = mins * 60;
-      timer.elapsed_secs = 0;
-      timer.is_running = false;
-      timer.is_paused = false;
       saveStore();
       const snap = snapshot();
       broadcast('timer:reset', snap);
+      broadcast('stats:updated', null);
       return snap;
     }
 
@@ -690,6 +959,37 @@ ipcMain.handle('pomo:invoke', (_event, cmd, args) => {
       else if (key === 'always_on_top') {
         applyAlwaysOnTop(value === 'true' || value === true);
         return { ...store.settings };
+      } else if (key === 'ai_api_base_url') store.settings.ai_api_base_url = String(value).trim();
+      else if (key === 'ai_api_key') store.settings.ai_api_key = String(value).trim();
+      else if (key === 'ai_model') store.settings.ai_model = String(value).trim();
+      else if (key === 'ai_interval_secs') {
+        const secs = Math.max(15, Math.min(120, Math.round(Number(value) || 30)));
+        store.settings.ai_interval_secs = secs;
+      } else if (key === 'ai_study_goal') {
+        store.settings.ai_study_goal = String(value).trim().slice(0, 60);
+      } else if (key === 'ai_camera_source') {
+        store.settings.ai_camera_source = value === 'phone' ? 'phone' : 'local';
+      }
+      saveStore();
+      broadcast('settings:changed', { ...store.settings });
+      return { ...store.settings };
+    }
+
+    case 'settings_set_ai': {
+      if (typeof args.ai_api_base_url === 'string') {
+        store.settings.ai_api_base_url = args.ai_api_base_url.trim();
+      }
+      if (typeof args.ai_model === 'string') {
+        store.settings.ai_model = args.ai_model.trim();
+      }
+      if (typeof args.ai_api_key === 'string') {
+        store.settings.ai_api_key = args.ai_api_key.trim();
+      }
+      if (args.ai_interval_secs !== undefined) {
+        store.settings.ai_interval_secs = Math.max(
+          15,
+          Math.min(120, Math.round(Number(args.ai_interval_secs) || 30))
+        );
       }
       saveStore();
       broadcast('settings:changed', { ...store.settings });
@@ -729,6 +1029,276 @@ ipcMain.handle('pomo:invoke', (_event, cmd, args) => {
       broadcast('stats:updated', null);
       return;
 
+    case 'session_update_note': {
+      const startMs = Number(args.start);
+      const note = String(args.note ?? '').trim().slice(0, 120);
+      const dateKey = typeof args.date === 'string' && args.date ? args.date : todayKey();
+
+      if (segmentStartMs !== null && startMs === segmentStartMs) {
+        segmentNote = note;
+      }
+
+      const dayRec = store.days[dateKey];
+      if (dayRec && Array.isArray(dayRec.sessions)) {
+        const target = dayRec.sessions.find((s) => Number(s.start) === startMs);
+        if (target) {
+          target.note = note;
+          saveStore();
+        }
+      }
+      broadcast('stats:updated', null);
+      return { ok: true };
+    }
+
+    case 'supervise_get_state':
+      return superviseSnapshot();
+
+    case 'supervise_start': {
+      // Cleanly finish any prior supervision session or running/paused Pomodoro timer
+      if (supervise.active || supervise.alarm_active) {
+        stopSuperviseSession();
+      }
+      if (timer.is_running || timer.is_paused || timer.elapsed_secs > 0 || timer.round_type !== 'work' || timer.is_ringing) {
+        resetPomodoroToIdle();
+        broadcast('timer:reset', snapshot());
+        broadcast('stats:updated', null);
+      }
+
+      superviseSessionId += 1;
+      superviseAnalyzing = false;
+      supervise = {
+        active: true,
+        status: 'studying',
+        elapsed_secs: 0,
+        last_reason: '准备开始 AI 检测...',
+        last_check_ms: 0,
+        distract_streak: 0,
+        away_streak: 0,
+        alarm_active: false,
+        screen_checked: false,
+        last_error: '',
+      };
+      startSuperviseTickLoop();
+      broadcastSupervise();
+      return superviseSnapshot();
+    }
+
+    case 'supervise_toggle_pause': {
+      if (!supervise.active) return superviseSnapshot();
+      if (supervise.alarm_active) {
+        stopSuperviseAlarm();
+        supervise.distract_streak = 0;
+        supervise.status = 'studying';
+        supervise.last_reason = '已确认回到学习';
+        startSuperviseTickLoop();
+      } else if (supervise.status === 'paused_manual') {
+        supervise.status = 'studying';
+        supervise.last_reason = '继续监督计时';
+        startSuperviseTickLoop();
+      } else {
+        supervise.status = 'paused_manual';
+        supervise.last_reason = '已手动暂停';
+        stopSuperviseTickLoop();
+        if (superviseUnsavedTicks > 0) {
+          saveStore();
+          superviseUnsavedTicks = 0;
+          broadcast('stats:updated', null);
+        }
+      }
+      broadcastSupervise();
+      return superviseSnapshot();
+    }
+
+    case 'supervise_confirm_distraction': {
+      if (!supervise.active) return superviseSnapshot();
+      stopSuperviseAlarm();
+      supervise.distract_streak = 0;
+      supervise.away_streak = 0;
+      supervise.status = 'studying';
+      supervise.last_reason = '已确认回到学习';
+      startSuperviseTickLoop();
+      broadcastSupervise();
+      return superviseSnapshot();
+    }
+
+    case 'supervise_stop': {
+      stopSuperviseSession();
+      return superviseSnapshot();
+    }
+
+    case 'supervise_analyze_frame': {
+      if (
+        !supervise.active ||
+        supervise.status === 'paused_manual' ||
+        supervise.alarm_active ||
+        superviseAnalyzing
+      ) {
+        return superviseSnapshot();
+      }
+      const reqSessionId = superviseSessionId;
+      superviseAnalyzing = true;
+      superviseAbortController = new AbortController();
+      const reqSignal = superviseAbortController.signal;
+      const usePhone = args.usePhoneCam === true || (!args.cameraDataUrl && store.settings.ai_camera_source === 'phone');
+
+      return (async () => {
+        try {
+          let frameDataUrl = args.cameraDataUrl || '';
+          if (usePhone) {
+            frameDataUrl = await phoneCam.requestFreshFrame(5500);
+            if (!frameDataUrl) {
+              throw new Error('手机镜头尚未连接或画面超时，请确认手机页面未熄屏或切后台');
+            }
+          }
+          if (
+            reqSessionId !== superviseSessionId ||
+            !supervise.active ||
+            supervise.status === 'paused_manual' ||
+            supervise.alarm_active
+          ) {
+            return superviseSnapshot();
+          }
+          const result = await aiSupervisor.analyzeFrame({
+            cameraDataUrl: frameDataUrl,
+            apiBaseUrl: store.settings.ai_api_base_url,
+            apiKey: store.settings.ai_api_key,
+            model: store.settings.ai_model,
+            studyGoal: store.settings.ai_study_goal,
+            signal: reqSignal,
+          });
+          if (
+            reqSessionId !== superviseSessionId ||
+            !supervise.active ||
+            supervise.status === 'paused_manual' ||
+            supervise.alarm_active
+          ) {
+            return superviseSnapshot();
+          }
+          supervise.last_check_ms = Date.now();
+          supervise.last_error = '';
+          supervise.screen_checked = result.screenChecked;
+
+          if (result.state === 'studying') {
+            supervise.distract_streak = 0;
+            supervise.away_streak = 0;
+            supervise.status = 'studying';
+            supervise.last_reason = result.reason;
+            startSuperviseTickLoop();
+          } else if (result.state === 'away') {
+            // Away from desk: silently pause without alarm sound, avoid redundant disk writes
+            supervise.distract_streak = 0;
+            supervise.away_streak += 1;
+            supervise.status = 'away';
+            supervise.last_reason = result.reason || '离开座位（已静默暂停）';
+            stopSuperviseTickLoop();
+            if (segmentStartMs !== null) {
+              const flushed = flushActiveSegment(15);
+              if (!flushed && superviseUnsavedTicks > 0) saveStore();
+              superviseUnsavedTicks = 0;
+              broadcast('stats:updated', null);
+            }
+          } else if (result.state === 'distracted') {
+            supervise.away_streak = 0;
+            supervise.distract_streak += 1;
+            if (supervise.distract_streak >= 2) {
+              // Confirmed distraction: pause timer + persistent alarm until user confirms
+              supervise.status = 'distracted';
+              supervise.last_reason = result.reason || '检测到分心';
+              supervise.alarm_active = true;
+              stopSuperviseTickLoop();
+              if (segmentStartMs !== null) {
+                const flushed = flushActiveSegment(15);
+                if (!flushed && superviseUnsavedTicks > 0) saveStore();
+                superviseUnsavedTicks = 0;
+                broadcast('stats:updated', null);
+              }
+
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.flashFrame(true);
+                mainWindow.webContents.send('host:event', {
+                  event: 'audio:alert',
+                  payload: {
+                    volume: store.settings.volume,
+                    sound: '/audio/alert-work.mp3',
+                    repeats: 999,
+                    gapMs: 650,
+                  },
+                });
+              }
+              try {
+                if (Notification.isSupported()) {
+                  new Notification({
+                    title: '专注督促提醒',
+                    body: `检测到分心（${supervise.last_reason}），计时已暂停，请点击确认回到学习。`,
+                    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+                  }).show();
+                }
+              } catch {}
+            } else {
+              // First strike grace window: update badge if returning from away so status stays accurate
+              if (supervise.status === 'away') {
+                supervise.status = 'studying';
+                startSuperviseTickLoop();
+              }
+              supervise.last_reason = `疑似分心：${result.reason}（若持续将提醒）`;
+            }
+          }
+          broadcastSupervise();
+          return superviseSnapshot();
+        } catch (err) {
+          if (reqSessionId !== superviseSessionId || !supervise.active) {
+            return superviseSnapshot();
+          }
+          supervise.last_check_ms = Date.now();
+          supervise.last_error = err?.message || String(err);
+          writeLog(`supervise_analyze_frame error: ${supervise.last_error}`);
+          broadcastSupervise();
+          return superviseSnapshot();
+        } finally {
+          if (reqSessionId === superviseSessionId) {
+            superviseAnalyzing = false;
+            superviseAbortController = null;
+          }
+        }
+      })();
+    }
+
+    case 'ai_test_connection': {
+      return aiSupervisor.testVisionConnection({
+        apiBaseUrl: args.apiBaseUrl ?? store.settings.ai_api_base_url,
+        apiKey: args.apiKey ?? store.settings.ai_api_key,
+        model: args.model ?? store.settings.ai_model,
+      });
+    }
+
+    case 'phone_cam_start': {
+      return phoneCam.startServer({
+        certCachePath: path.join(app.getPath('userData'), 'phone-cam-cert.json'),
+        getSuperviseState: () => ({
+          active: supervise.active && supervise.status !== 'paused_manual' && !supervise.alarm_active,
+          intervalSecs: store.settings.ai_interval_secs || 30,
+        }),
+        onStatusChange: (snap) => broadcast('phonecam:status', snap),
+      });
+    }
+
+    case 'phone_cam_stop': {
+      phoneCam.stopServer();
+      return phoneCam.getStatusSnapshot();
+    }
+
+    case 'phone_cam_status': {
+      return phoneCam.getStatusSnapshot();
+    }
+
+    case 'phone_cam_set_ip': {
+      return phoneCam.setLanIp(args.ip);
+    }
+
+    case 'phone_cam_get_frame': {
+      return phoneCam.getLatestFrame();
+    }
+
     default:
       return null;
   }
@@ -745,13 +1315,25 @@ app.whenReady().then(() => {
   loadStore();
   timer.total_secs = store.settings.time_work_secs || 25 * 60;
 
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    if (permission === 'media') {
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
   protocol.handle('pomo', (request) => {
     const u = new URL(request.url);
     let relPath = decodeURIComponent(u.pathname);
     if (relPath === '/' || relPath === '') relPath = '/index.html';
 
     let filePath = path.join(BUILD_DIR, relPath);
-    if (!filePath.startsWith(BUILD_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    if (
+      (filePath !== BUILD_DIR && !filePath.startsWith(BUILD_DIR + path.sep)) ||
+      !fs.existsSync(filePath) ||
+      fs.statSync(filePath).isDirectory()
+    ) {
       filePath = path.join(BUILD_DIR, 'index.html');
     }
 
@@ -767,8 +1349,17 @@ app.whenReady().then(() => {
   createMainWindow();
 });
 
+app.on('before-quit', () => {
+  phoneCam.stopServer();
+  aiSupervisor.dispose();
+});
+
 app.on('window-all-closed', () => {
-  flushActiveSegment(60);
+  stopTickLoop();
+  stopSuperviseTickLoop();
+  phoneCam.stopServer();
+  aiSupervisor.dispose();
+  flushActiveSegment(15);
   saveStore();
   app.quit();
 });

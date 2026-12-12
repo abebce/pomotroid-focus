@@ -53,7 +53,7 @@
     window.addEventListener('focus', clearRestoredTitlebarFocus);
     document.addEventListener('pointermove', clearSuppressedTitlebarHover);
     return () => {
-      unlisten.then((fn) => fn());
+      unlisten();
       window.removeEventListener('focus', clearRestoredTitlebarFocus);
       document.removeEventListener('pointermove', clearSuppressedTitlebarHover);
     };

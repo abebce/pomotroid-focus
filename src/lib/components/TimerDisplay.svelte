@@ -4,41 +4,51 @@
 
   interface Props {
     state: TimerState;
+    editable?: boolean;
+    previewMinutes?: number | null;
     onSetMinutes?: (mins: number) => void;
   }
 
-  let { state: snap, onSetMinutes }: Props = $props();
+  let { state: snap, editable = false, previewMinutes = null, onSetMinutes }: Props = $props();
 
-  let remaining = $derived(Math.max(0, snap.total_secs - snap.elapsed_secs));
+  let remaining = $derived(
+    previewMinutes !== null ? previewMinutes * 60 : Math.max(0, snap.total_secs - snap.elapsed_secs)
+  );
   let minutes = $derived(Math.floor(remaining / 60));
   let seconds = $derived(remaining % 60);
   let display = $derived(`${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`);
+  let isBreak = $derived(snap.round_type === 'short-break');
 
   function stepMinutes(delta: number) {
-    if (snap.is_running || !onSetMinutes) return;
+    if (!editable || !onSetMinutes) return;
     const base = Math.max(1, Math.round(snap.total_secs / 60));
     onSetMinutes(Math.max(1, Math.min(180, base + delta)));
   }
 </script>
 
-<div class="display" class:idle={!snap.is_running}>
-  <div class="time-row">
-    {#if !snap.is_running}
-      <button
-        class="step-btn"
-        onclick={() => stepMinutes(-1)}
-        title="减少 1 分钟"
-        aria-label="减少 1 分钟">−</button
-      >
-    {/if}
-    <span class="time">{display}</span>
-    {#if !snap.is_running}
-      <button
-        class="step-btn"
-        onclick={() => stepMinutes(1)}
-        title="增加 1 分钟"
-        aria-label="增加 1 分钟">+</button
-      >
+<div class="display" class:idle={editable}>
+  <div class="display-inner">
+    <div class="time-row">
+      {#if editable}
+        <button
+          class="step-btn"
+          onclick={() => stepMinutes(-1)}
+          title="减少 1 分钟"
+          aria-label="减少 1 分钟">−</button
+        >
+      {/if}
+      <span class="time">{display}</span>
+      {#if editable}
+        <button
+          class="step-btn"
+          onclick={() => stepMinutes(1)}
+          title="增加 1 分钟"
+          aria-label="增加 1 分钟">+</button
+        >
+      {/if}
+    </div>
+    {#if isBreak}
+      <span class="mode-tag">休息中</span>
     {/if}
   </div>
 </div>
@@ -57,10 +67,25 @@
     pointer-events: auto;
   }
 
+  .display-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+
   .time-row {
     display: flex;
     align-items: center;
     gap: 4px;
+  }
+
+  .mode-tag {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--color-short-round, #4ec98b);
+    margin-top: 2px;
   }
 
   .time {

@@ -34,15 +34,12 @@
   }
 
   onMount(() => {
-    const cleanups: UnlistenFn[] = [];
     refreshAll();
-    (async () => {
-      cleanups.push(
-        await onRoundChange(refreshAll),
-        await onSessionsCleared(refreshAll),
-        await onStatsUpdated(refreshAll)
-      );
-    })();
+    const cleanups: UnlistenFn[] = [
+      onRoundChange(refreshAll),
+      onSessionsCleared(refreshAll),
+      onStatsUpdated(refreshAll),
+    ];
     return () => {
       for (const fn of cleanups) fn();
     };

@@ -29,26 +29,27 @@
   }
 
   onMount(() => {
-    const cleanups: UnlistenFn[] = [];
-
-    // Track live OS color scheme changes to update picker highlights.
+    let disposed = false;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const mqListener = (e: MediaQueryListEvent) => {
       osDark = e.matches;
     };
     mq.addEventListener('change', mqListener);
-    cleanups.push(() => mq.removeEventListener('change', mqListener));
+
+    const cleanups: UnlistenFn[] = [
+      () => mq.removeEventListener('change', mqListener),
+      onThemesChanged((updated) => {
+        themes = updated;
+      }),
+    ];
 
     (async () => {
-      themes = await getThemes();
-      cleanups.push(
-        await onThemesChanged((updated) => {
-          themes = updated;
-        })
-      );
+      const list = await getThemes();
+      if (!disposed) themes = list;
     })();
 
     return () => {
+      disposed = true;
       for (const fn of cleanups) fn();
     };
   });

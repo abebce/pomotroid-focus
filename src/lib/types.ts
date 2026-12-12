@@ -9,6 +9,7 @@ export interface TimerState {
   total_secs: number;
   is_running: boolean;
   is_paused: boolean;
+  is_ringing?: boolean;
   work_round_number: number;
   work_rounds_total: number;
   session_work_count: number;
@@ -53,6 +54,39 @@ export interface Settings {
   local_shortcut_volume_up: string;
   local_shortcut_mute: string;
   local_shortcut_fullscreen: string;
+  ai_api_base_url?: string;
+  ai_api_key?: string;
+  ai_model?: string;
+  ai_interval_secs?: number;
+  ai_study_goal?: string;
+  ai_camera_source?: 'local' | 'phone';
+}
+
+export interface PhoneCamStatus {
+  running: boolean;
+  connected: boolean;
+  url: string;
+  lanIp: string;
+  candidateIps: { name: string; ip: string }[];
+  port: number;
+  lastSeenMs: number;
+  hasFrame: boolean;
+  latestFrameAt: number;
+}
+
+export type SuperviseStatus = 'idle' | 'studying' | 'away' | 'distracted' | 'paused_manual';
+
+export interface SuperviseState {
+  active: boolean;
+  status: SuperviseStatus;
+  elapsed_secs: number;
+  last_reason: string;
+  last_check_ms: number;
+  distract_streak: number;
+  away_streak: number;
+  alarm_active: boolean;
+  screen_checked: boolean;
+  last_error: string;
 }
 
 export interface UpdateInfo {
@@ -81,6 +115,7 @@ export interface FocusSession {
   start: number; // epoch ms
   end: number;   // epoch ms
   secs: number;
+  note?: string;
 }
 
 export interface DailyStats {

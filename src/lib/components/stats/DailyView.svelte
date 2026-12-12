@@ -1,10 +1,53 @@
 <script lang="ts">
   // Redesigned Daily view centered on real focus duration, hourly distribution strip & session timeline.
   import type { DailyStats } from '$lib/types';
+  import { sessionUpdateNote } from '$lib/ipc';
 
   let { today }: { today: DailyStats | null } = $props();
 
   let hoveredHour = $state<number | null>(null);
+  let editingStart = $state<number | null>(null);
+  let draftNotes = $state<Record<number, string>>({});
+
+  function getNoteValue(start: number, saved?: string): string {
+    if (editingStart === start && start in draftNotes) {
+      return draftNotes[start];
+    }
+    return saved ?? '';
+  }
+
+  function handleFocus(start: number, saved?: string) {
+    editingStart = start;
+    draftNotes = { ...draftNotes, [start]: saved ?? '' };
+  }
+
+  function handleInput(start: number, value: string) {
+    draftNotes = { ...draftNotes, [start]: value };
+  }
+
+  async function commitNote(start: number, saved?: string) {
+    const next = (draftNotes[start] ?? saved ?? '').trim();
+    if (editingStart === start) {
+      editingStart = null;
+    }
+    if (next !== (saved ?? '').trim()) {
+      try {
+        await sessionUpdateNote(start, next);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleKeydown(e: KeyboardEvent, start: number, saved?: string) {
+    if (e.key === 'Enter') {
+      (e.currentTarget as HTMLInputElement).blur();
+    } else if (e.key === 'Escape') {
+      draftNotes = { ...draftNotes, [start]: saved ?? '' };
+      editingStart = null;
+      (e.currentTarget as HTMLInputElement).blur();
+    }
+  }
 
   function fmtDuration(secs: number): string {
     const mins = Math.floor(Math.max(0, secs) / 60);
@@ -104,10 +147,22 @@
       <div class="empty-state">今天还没有专注记录，在右侧开启第一轮专注吧</div>
     {:else}
       <div class="session-list">
-        {#each sessions as seg}
+        {#each sessions as seg (seg.start)}
           <div class="session-row">
             <span class="seg-dot"></span>
-            <span class="seg-range">{fmtClock(seg.start)} — {fmtClock(seg.end)}</span>
+            <span class="seg-range">{fmtClock(seg.start)}–{fmtClock(seg.end)}</span>
+            <input
+              class="seg-note"
+              type="text"
+              maxlength="120"
+              placeholder="添加备注..."
+              aria-label="专注内容备注"
+              value={getNoteValue(seg.start, seg.note)}
+              onfocus={() => handleFocus(seg.start, seg.note)}
+              oninput={(e) => handleInput(seg.start, (e.currentTarget as HTMLInputElement).value)}
+              onblur={() => commitNote(seg.start, seg.note)}
+              onkeydown={(e) => handleKeydown(e, seg.start, seg.note)}
+            />
             <span class="seg-dur">{fmtCnDuration(seg.secs)}</span>
           </div>
         {/each}
@@ -294,16 +349,19 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding-right: 2px;
-    scrollbar-width: thin;
-    scrollbar-color: var(--color-separator) transparent;
+    scrollbar-width: none;
+  }
+
+  .session-list::-webkit-scrollbar {
+    display: none;
+    width: 0;
   }
 
   .session-row {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 7px 10px;
+    gap: 8px;
+    padding: 6px 10px;
     border-radius: 6px;
     background: color-mix(in oklch, var(--color-foreground) 4%, transparent);
     font-size: 0.76rem;
@@ -321,10 +379,41 @@
     font-family: 'Mona Sans Mono', monospace;
     color: var(--color-foreground-darker);
     font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .seg-note {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-family: inherit;
+    font-size: 0.75rem;
+    color: var(--color-foreground);
+    outline: none;
+    transition:
+      background var(--transition-default),
+      border-color var(--transition-default);
+  }
+
+  .seg-note::placeholder {
+    color: var(--color-foreground-darker);
+    opacity: 0.45;
+  }
+
+  .seg-note:hover {
+    background: color-mix(in oklch, var(--color-foreground) 5%, transparent);
+  }
+
+  .seg-note:focus {
+    background: color-mix(in oklch, var(--color-background) 65%, transparent);
+    border-color: color-mix(in oklch, var(--color-focus-round) 55%, transparent);
   }
 
   .seg-dur {
-    margin-left: auto;
+    flex-shrink: 0;
     font-family: 'Mona Sans Mono', monospace;
     font-weight: 500;
     color: var(--color-foreground);

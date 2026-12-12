@@ -4,10 +4,10 @@ import type {
   TimerState,
   Settings,
   Theme,
-  CustomAudioInfo,
   DetailedStats,
   OverviewStats,
-  UpdateInfo,
+  SuperviseState,
+  PhoneCamStatus,
 } from '$lib/types';
 
 export type UnlistenFn = () => void;
@@ -30,15 +30,14 @@ function host(): PomoHostBridge {
 const invoke = <T>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
   host().invoke<T>(cmd, args);
 
-const listen = <T>(event: string, cb: (payload: T) => void): Promise<UnlistenFn> =>
-  Promise.resolve(host().on<T>(event, cb));
+const listen = <T>(event: string, cb: (payload: T) => void): UnlistenFn =>
+  host().on<T>(event, cb);
 
 // --- Timer commands ---
 
 export const timerToggle = () => invoke<void>('timer_toggle');
+export const timerStartBreak = () => invoke<TimerState>('timer_start_break');
 export const timerReset = () => invoke<void>('timer_reset');
-export const timerRestartRound = () => invoke<void>('timer_restart_round');
-export const timerSkip = () => invoke<void>('timer_skip');
 export const timerSetMinutes = (minutes: number) =>
   invoke<TimerState>('timer_set_minutes', { minutes });
 export const getTimerState = () => invoke<TimerState>('timer_get_state');
@@ -48,8 +47,13 @@ export const getTimerState = () => invoke<TimerState>('timer_get_state');
 export const getSettings = () => invoke<Settings>('settings_get');
 export const setSetting = (key: string, value: string) =>
   invoke<Settings>('settings_set', { key, value });
+export const setAiSettings = (payload: {
+  ai_api_base_url?: string;
+  ai_model?: string;
+  ai_api_key?: string;
+  ai_interval_secs?: number;
+}) => invoke<Settings>('settings_set_ai', payload);
 export const resetSettings = () => invoke<Settings>('settings_reset_defaults');
-export const reloadShortcuts = () => Promise.resolve();
 
 // --- Theme commands ---
 
@@ -62,8 +66,6 @@ export const notificationShow = (title: string, body: string) =>
 
 // --- Window commands ---
 
-export const setWindowVisibility = (visible: boolean) =>
-  host().winControl<void>('setVisibility', visible);
 export const windowShow = () => host().winControl<void>('show');
 export const windowMinimize = () => host().winControl<void>('minimize');
 export const windowToggleMaximize = () => host().winControl<void>('toggleMaximize');
@@ -72,66 +74,75 @@ export const windowIsMaximized = () => host().winControl<boolean>('isMaximized')
 export const windowToggleAlwaysOnTop = () => host().winControl<boolean>('toggleAlwaysOnTop');
 export const windowGetAlwaysOnTop = () => host().winControl<boolean>('getAlwaysOnTop');
 export const windowOpenSettings = () => host().winControl<void>('openSettings');
-export const onWindowResized = (cb: () => void): Promise<UnlistenFn> =>
-  listen<void>('window:resized', cb);
-
-// --- Audio & misc stubs ---
-
-export const getCustomAudioInfo = () =>
-  Promise.resolve<CustomAudioInfo>({
-    work_alert: null,
-    short_break_alert: null,
-    long_break_alert: null,
-  });
-export const setCustomAudio = (_cue: string, _srcPath: string) => Promise.resolve('');
-export const clearCustomAudio = (_cue: string) => Promise.resolve();
-export const openAudioFilePicker = (): Promise<string | null> => Promise.resolve(null);
-export const openLogDir = () => Promise.resolve();
-export const getLogDir = () => Promise.resolve('');
-export const appVersion = () => Promise.resolve('1.7.1');
+export const onWindowResized = (cb: () => void): UnlistenFn => listen<void>('window:resized', cb);
 
 // --- Sessions & Stats commands ---
 
 export const clearSessionHistory = () => invoke<void>('sessions_clear');
+export const sessionUpdateNote = (start: number, note: string, date?: string) =>
+  invoke<{ ok: boolean }>('session_update_note', { start, note, date });
 export const statsGetDetailed = () => invoke<DetailedStats>('stats_get_detailed');
 export const statsGetOverview = () => invoke<OverviewStats>('stats_get_overview');
 
-// --- Platform & Updater stubs ---
+// --- AI Supervision commands ---
 
-export const accessibilityTrusted = () => Promise.resolve(true);
-export const traySupported = () => Promise.resolve(false);
-export const checkUpdate = () => Promise.resolve<UpdateInfo | null>(null);
-export const installUpdate = () => Promise.resolve();
+export const superviseGetState = () => invoke<SuperviseState>('supervise_get_state');
+export const superviseStart = () => invoke<SuperviseState>('supervise_start');
+export const superviseTogglePause = () => invoke<SuperviseState>('supervise_toggle_pause');
+export const superviseConfirmDistraction = () =>
+  invoke<SuperviseState>('supervise_confirm_distraction');
+export const superviseStop = () => invoke<SuperviseState>('supervise_stop');
+export const superviseAnalyzeFrame = (cameraDataUrl: string, usePhoneCam = false) =>
+  invoke<SuperviseState>('supervise_analyze_frame', { cameraDataUrl, usePhoneCam });
+export const aiTestConnection = (args?: {
+  apiBaseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}) => invoke<{ ok: boolean; message: string }>('ai_test_connection', args || {});
 
-// --- Event listeners ---
+// --- Phone Camera LAN bridge commands ---
+
+export const phoneCamStart = () => invoke<PhoneCamStatus>('phone_cam_start');
+export const phoneCamStop = () => invoke<PhoneCamStatus>('phone_cam_stop');
+export const phoneCamStatus = () => invoke<PhoneCamStatus>('phone_cam_status');
+export const phoneCamSetIp = (ip: string) => invoke<PhoneCamStatus>('phone_cam_set_ip', { ip });
+export const phoneCamGetFrame = () =>
+  invoke<{ dataUrl: string; at: number }>('phone_cam_get_frame');
+
+// --- Synchronous event listeners (prevents async onMount cleanup races) ---
 
 export const onTimerTick = (
   cb: (payload: { elapsed_secs: number; total_secs: number }) => void
-): Promise<UnlistenFn> =>
-  listen<{ elapsed_secs: number; total_secs: number }>('timer:tick', cb);
+): UnlistenFn => listen<{ elapsed_secs: number; total_secs: number }>('timer:tick', cb);
 
-export const onTimerPaused = (
-  cb: (payload: { elapsed_secs: number }) => void
-): Promise<UnlistenFn> => listen<{ elapsed_secs: number }>('timer:paused', cb);
+export const onTimerPaused = (cb: (payload: { elapsed_secs: number }) => void): UnlistenFn =>
+  listen<{ elapsed_secs: number }>('timer:paused', cb);
 
-export const onTimerResumed = (
-  cb: (payload: { elapsed_secs: number }) => void
-): Promise<UnlistenFn> => listen<{ elapsed_secs: number }>('timer:resumed', cb);
+export const onTimerResumed = (cb: (payload: { elapsed_secs: number }) => void): UnlistenFn =>
+  listen<{ elapsed_secs: number }>('timer:resumed', cb);
 
-export const onRoundChange = (cb: (state: TimerState) => void): Promise<UnlistenFn> =>
+export const onRoundChange = (cb: (state: TimerState) => void): UnlistenFn =>
   listen<TimerState>('timer:round-change', cb);
 
-export const onTimerReset = (cb: (state: TimerState) => void): Promise<UnlistenFn> =>
+export const onTimerReset = (cb: (state: TimerState) => void): UnlistenFn =>
   listen<TimerState>('timer:reset', cb);
 
-export const onSettingsChanged = (cb: (settings: Settings) => void): Promise<UnlistenFn> =>
+export const onSettingsChanged = (cb: (settings: Settings) => void): UnlistenFn =>
   listen<Settings>('settings:changed', cb);
 
-export const onThemesChanged = (cb: (themes: Theme[]) => void): Promise<UnlistenFn> =>
+export const onThemesChanged = (cb: (themes: Theme[]) => void): UnlistenFn =>
   listen<Theme[]>('themes:changed', cb);
 
-export const onSessionsCleared = (cb: () => void): Promise<UnlistenFn> =>
+export const onSessionsCleared = (cb: () => void): UnlistenFn =>
   listen<void>('sessions:cleared', cb);
 
-export const onStatsUpdated = (cb: () => void): Promise<UnlistenFn> =>
-  listen<void>('stats:updated', cb);
+export const onStatsUpdated = (cb: () => void): UnlistenFn => listen<void>('stats:updated', cb);
+
+export const onAlarmState = (cb: (payload: { ringing: boolean }) => void): UnlistenFn =>
+  listen<{ ringing: boolean }>('alarm:state', cb);
+
+export const onSuperviseState = (cb: (state: SuperviseState) => void): UnlistenFn =>
+  listen<SuperviseState>('supervise:state', cb);
+
+export const onPhoneCamStatus = (cb: (status: PhoneCamStatus) => void): UnlistenFn =>
+  listen<PhoneCamStatus>('phonecam:status', cb);

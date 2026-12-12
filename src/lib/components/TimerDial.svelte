@@ -7,10 +7,12 @@
   interface Props {
     snap: TimerState;
     countdown?: boolean;
+    editable?: boolean;
     onSetMinutes?: (mins: number) => void;
+    onPreviewMinutes?: (mins: number | null) => void;
   }
 
-  let { snap, countdown = true, onSetMinutes }: Props = $props();
+  let { snap, countdown = true, editable = false, onSetMinutes, onPreviewMinutes }: Props = $props();
 
   const CIRCUMFERENCE = 691.15; // 2π × 110 ≈ 691.15
   const R = 110;
@@ -22,8 +24,12 @@
 
   let svgEl = $state<SVGSVGElement | undefined>(undefined);
   let dragging = $state(false);
+  let dragMins = $state<number | null>(null);
 
-  let currentMins = $derived(Math.max(1, Math.round(snap.total_secs / 60)));
+  let currentMins = $derived(dragMins ?? Math.max(1, Math.round(snap.total_secs / 60)));
+  let ringColor = $derived(
+    snap.round_type === 'short-break' ? 'var(--color-short-round, #4ec98b)' : 'var(--color-focus-round)'
+  );
 
   // Knob position around the dial (1..60 mins mapped around 360 deg when idle).
   let knobAngleRad = $derived.by(() => {
@@ -48,38 +54,53 @@
     }
   });
 
-  function updateFromPointer(clientX: number, clientY: number) {
-    if (!svgEl || snap.is_running || !onSetMinutes) return;
+  function computeMinsFromPointer(clientX: number, clientY: number): number | null {
+    if (!svgEl || !editable) return null;
     const rect = svgEl.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     let angle = Math.atan2(clientY - cy, clientX - cx) + Math.PI / 2;
     if (angle < 0) angle += Math.PI * 2;
     const frac = angle / (Math.PI * 2);
-    const mins = Math.max(1, Math.min(MAX_KNOB_MINS, Math.round(frac * MAX_KNOB_MINS) || 1));
-    if (mins !== currentMins) {
-      onSetMinutes(mins);
-    }
+    return Math.max(1, Math.min(MAX_KNOB_MINS, Math.round(frac * MAX_KNOB_MINS) || 1));
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (snap.is_running || !onSetMinutes) return;
+    if (!editable || !onSetMinutes) return;
     dragging = true;
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    updateFromPointer(e.clientX, e.clientY);
+    const mins = computeMinsFromPointer(e.clientX, e.clientY);
+    if (mins !== null) {
+      dragMins = mins;
+      onPreviewMinutes?.(mins);
+    }
   }
 
   function onPointerMove(e: PointerEvent) {
     if (!dragging) return;
-    updateFromPointer(e.clientX, e.clientY);
+    const mins = computeMinsFromPointer(e.clientX, e.clientY);
+    if (mins !== null && mins !== dragMins) {
+      dragMins = mins;
+      onPreviewMinutes?.(mins);
+    }
   }
 
   function onPointerUp() {
+    if (!dragging) return;
     dragging = false;
+    const committed = dragMins;
+    dragMins = null;
+    onPreviewMinutes?.(null);
+    if (committed !== null && onSetMinutes) {
+      const savedMins = Math.max(1, Math.round(snap.total_secs / 60));
+      if (committed !== savedMins) {
+        onSetMinutes(committed);
+      }
+    }
   }
 
   function onWheel(e: WheelEvent) {
-    if (snap.is_running || !onSetMinutes) return;
+    if (!editable || !onSetMinutes) return;
     e.preventDefault();
     const delta = e.deltaY < 0 ? 1 : -1;
     const next = Math.max(1, Math.min(180, currentMins + delta));
@@ -91,7 +112,7 @@
 <svg
   bind:this={svgEl}
   class="dial"
-  class:editable={!snap.is_running}
+  class:editable={editable}
   viewBox="0 0 230 230"
   onwheel={onWheel}
 >
@@ -108,15 +129,15 @@
     class="progress"
     d="M115,5c60.8,0,110,49.2,110,110s-49.2,110-110,110S5,175.8,5,115S54.2,5,115,5"
     fill="none"
-    stroke="var(--color-focus-round)"
+    stroke={ringColor}
     stroke-width="10"
     stroke-linecap="round"
     stroke-dasharray={CIRCUMFERENCE}
     stroke-dashoffset={$dashOffset}
   />
 
-  <!-- Invisible wider ring hit-area + rotary knob handle when idle -->
-  {#if !snap.is_running}
+  <!-- Invisible wider ring hit-area + rotary knob handle when editable -->
+  {#if editable}
     <circle
       cx={CX}
       cy={CY}
@@ -135,7 +156,7 @@
       cy={knobY}
       r="7"
       fill="var(--color-foreground)"
-      stroke="var(--color-focus-round)"
+      stroke={ringColor}
       stroke-width="3"
       class="knob-handle"
       onpointerdown={onPointerDown}
