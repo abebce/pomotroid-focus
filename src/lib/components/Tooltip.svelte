@@ -84,6 +84,7 @@
   onpointerenter={show}
   onpointermove={show}
   onpointerleave={hide}
+  onpointerdown={hide}
   aria-describedby={visible ? tooltipId : undefined}
 >
   {@render children()}

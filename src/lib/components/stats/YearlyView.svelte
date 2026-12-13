@@ -1,7 +1,10 @@
 <script lang="ts">
   // Redesigned Total Overview: Month heatmap calendar (default) + Year 4x3 mini-calendar matrix.
   // Zero scrollbars, 100% aligned with focus duration (hours/minutes) & Pomotroid theme tokens.
-  import type { OverviewStats } from '$lib/types';
+  import { fade, fly } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
+  import type { OverviewStats, DayDetailStats } from '$lib/types';
+  import { statsGetDayDetail, sessionUpdateNote } from '$lib/ipc';
 
   let { overview }: { overview: OverviewStats | null } = $props();
 
@@ -15,6 +18,86 @@
   let viewMonth = $state(now.getMonth()); // 0..11
   let selectedDate = $state(TODAY_KEY);
   let hoveredDate = $state<string | null>(null);
+  let detailDate = $state<string | null>(null);
+  let detailData = $state<DayDetailStats | null>(null);
+  let detailLoading = $state(false);
+  let editingStart = $state<number | null>(null);
+  let draftNotes = $state<Record<number, string>>({});
+
+  function fmtClock(ms: number): string {
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function fmtDateLabel(dateKey: string): string {
+    const [y, m, d] = dateKey.split('-');
+    return `${y}年${Number(m)}月${Number(d)}日`;
+  }
+
+  async function openDayDetail(key: string) {
+    selectedDate = key;
+    detailDate = key;
+    detailLoading = true;
+    editingStart = null;
+    draftNotes = {};
+    try {
+      detailData = await statsGetDayDetail(key);
+    } catch {
+      detailData = { date: key, secs: Number(daysMap[key] || 0), rounds: 0, sessions: [] };
+    } finally {
+      detailLoading = false;
+    }
+  }
+
+  function closeDayDetail() {
+    detailDate = null;
+    editingStart = null;
+  }
+
+  function getNoteValue(start: number, saved?: string): string {
+    if (editingStart === start && start in draftNotes) return draftNotes[start];
+    return saved ?? '';
+  }
+
+  function handleNoteFocus(start: number, saved?: string) {
+    editingStart = start;
+    draftNotes = { ...draftNotes, [start]: saved ?? '' };
+  }
+
+  function handleNoteInput(start: number, val: string) {
+    draftNotes = { ...draftNotes, [start]: val };
+  }
+
+  async function commitDayNote(start: number, saved?: string) {
+    if (!detailDate) return;
+    const next = (draftNotes[start] ?? saved ?? '').trim();
+    if (editingStart === start) editingStart = null;
+    if (next !== (saved ?? '').trim()) {
+      try {
+        await sessionUpdateNote(start, next, detailDate);
+        if (detailData) {
+          detailData = {
+            ...detailData,
+            sessions: detailData.sessions.map((s) =>
+              s.start === start ? { ...s, note: next } : s
+            ),
+          };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleNoteKeydown(e: KeyboardEvent, start: number, saved?: string) {
+    if (e.key === 'Enter') {
+      (e.currentTarget as HTMLInputElement).blur();
+    } else if (e.key === 'Escape') {
+      draftNotes = { ...draftNotes, [start]: saved ?? '' };
+      editingStart = null;
+      (e.currentTarget as HTMLInputElement).blur();
+    }
+  }
 
   const daysMap = $derived(overview?.days ?? {});
 
@@ -149,6 +232,7 @@
   });
 
   function prevPeriod() {
+    detailDate = null;
     if (mode === 'month') {
       if (viewMonth === 0) {
         viewMonth = 11;
@@ -162,6 +246,7 @@
   }
 
   function nextPeriod() {
+    detailDate = null;
     if (mode === 'month') {
       if (viewMonth === 11) {
         viewMonth = 0;
@@ -220,7 +305,10 @@
         class="mode-pill"
         class:active={mode === 'month'}
         data-mode="month"
-        onclick={() => (mode = 'month')}
+        onclick={() => {
+          detailDate = null;
+          mode = 'month';
+        }}
       >
         月
       </button>
@@ -228,7 +316,10 @@
         class="mode-pill"
         class:active={mode === 'year'}
         data-mode="year"
-        onclick={() => (mode = 'year')}
+        onclick={() => {
+          detailDate = null;
+          mode = 'year';
+        }}
       >
         年
       </button>
@@ -237,8 +328,54 @@
 
   <!-- Main visualization -->
   <div class="body">
-    {#if mode === 'month'}
-      <div class="month-wrap">
+    {#if detailDate}
+      <div class="day-detail" in:fly={{ x: 16, duration: 190, easing: cubicOut }}>
+        <div class="detail-head">
+          <button type="button" class="back-cal-btn" onclick={closeDayDetail}>
+            ‹ 返回月历
+          </button>
+          <span class="detail-date-title">{fmtDateLabel(detailDate)}</span>
+          <span class="detail-dur-badge">
+            {detailData && detailData.secs >= 60 ? fmtCnFull(detailData.secs) : '0 分钟'}
+          </span>
+        </div>
+
+        {#if detailLoading}
+          <div class="detail-empty">正在读取当日记录...</div>
+        {:else if !detailData || detailData.sessions.length === 0}
+          <div class="detail-empty">
+            {#if detailData && detailData.secs >= 60}
+              当天共专注 {fmtCnFull(detailData.secs)}，暂无分段明细
+            {:else}
+              这一天还没有专注记录
+            {/if}
+          </div>
+        {:else}
+          <div class="detail-list">
+            {#each detailData.sessions as seg (seg.start)}
+              <div class="detail-row">
+                <span class="d-dot"></span>
+                <span class="d-range">{fmtClock(seg.start)}–{fmtClock(seg.end)}</span>
+                <input
+                  class="d-note"
+                  type="text"
+                  maxlength="120"
+                  placeholder="补充这段时间学了什么..."
+                  aria-label="历史专注备注"
+                  value={getNoteValue(seg.start, seg.note)}
+                  onfocus={() => handleNoteFocus(seg.start, seg.note)}
+                  oninput={(e) => handleNoteInput(seg.start, (e.currentTarget as HTMLInputElement).value)}
+                  onblur={() => commitDayNote(seg.start, seg.note)}
+                  onkeydown={(e) => handleNoteKeydown(e, seg.start, seg.note)}
+                />
+                <span class="d-dur">{fmtCnFull(seg.secs)}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if mode === 'month'}
+      <div class="month-wrap" in:fade={{ duration: 150 }}>
         <div class="weekdays">
           {#each WEEK_LABELS as w}
             <span>{w}</span>
@@ -255,12 +392,13 @@
                 class:selected={c.key === selectedDate}
                 class:future={c.isFuture}
                 onclick={() => {
-                  if (c.key) selectedDate = c.key;
+                  if (c.key) openDayDetail(c.key);
                 }}
                 onmouseenter={() => {
                   if (c.key) hoveredDate = c.key;
                 }}
                 onmouseleave={() => (hoveredDate = null)}
+                title="点击查看 / 编辑当日时间段记录"
               >
                 <span class="m-day">{c.day}</span>
                 {#if (c.secs ?? 0) >= 60}
@@ -272,7 +410,7 @@
         </div>
 
         <div class="month-foot">
-          <span class="detail-text">{activeInfoText}</span>
+          <span class="detail-text">{activeInfoText} · 点击日期看记录</span>
           <div class="legend">
             <span>少</span>
             <span class="leg lv-0"></span>
@@ -285,7 +423,7 @@
       </div>
     {:else}
       <!-- 4 columns x 3 rows mini-calendar matrix (zero scrollbar, calendar-style year overview) -->
-      <div class="year-grid">
+      <div class="year-grid" in:fade={{ duration: 150 }}>
         {#each yearMonths as mo}
           <button
             class="mini-month"
@@ -721,5 +859,140 @@
     width: 1px;
     background: var(--color-separator);
     margin: 10px 0;
+  }
+
+  /* ── Day Detail Drill-down ───────────────────────────────── */
+  .day-detail {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    animation: app-fade-in 0.16s ease both;
+  }
+
+  .detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--color-separator);
+    flex-shrink: 0;
+  }
+
+  .back-cal-btn {
+    background: color-mix(in oklch, var(--color-foreground) 7%, transparent);
+    border: 1px solid var(--color-separator);
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-size: 0.72rem;
+    color: var(--color-foreground);
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.15s ease;
+  }
+
+  .back-cal-btn:hover {
+    background: var(--color-hover);
+  }
+
+  .detail-date-title {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--color-foreground);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .detail-dur-badge {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--color-focus-round);
+    background: color-mix(in oklch, var(--color-focus-round) 14%, transparent);
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .detail-empty {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.78rem;
+    color: var(--color-foreground-darker);
+    opacity: 0.8;
+    text-align: center;
+  }
+
+  .detail-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .detail-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: color-mix(in oklch, var(--color-foreground) 4%, transparent);
+    border: 1px solid var(--color-separator);
+  }
+
+  .d-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--color-focus-round);
+    flex-shrink: 0;
+  }
+
+  .d-range {
+    font-family: 'Mona Sans Mono', monospace;
+    font-size: 0.72rem;
+    color: var(--color-foreground-darker);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .d-note {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 0.74rem;
+    color: var(--color-foreground);
+    font-family: inherit;
+    outline: none;
+    user-select: text;
+    transition: border-color 0.15s, background 0.15s;
+  }
+
+  .d-note::placeholder {
+    color: var(--color-foreground-darker);
+    opacity: 0.55;
+  }
+
+  .d-note:hover {
+    border-color: var(--color-separator);
+  }
+
+  .d-note:focus {
+    border-color: var(--color-accent);
+    background: color-mix(in oklch, var(--color-foreground) 5%, transparent);
+  }
+
+  .d-dur {
+    font-size: 0.7rem;
+    color: var(--color-foreground-darker);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 </style>

@@ -19,9 +19,9 @@
     phoneCamGetFrame,
     onPhoneCamStatus,
     setSetting,
-    windowOpenSettings,
     type UnlistenFn,
   } from '$lib/ipc';
+  import { openLeftPanel } from '$lib/stores/ui';
 
   interface Props {
     visible: boolean;
@@ -104,7 +104,40 @@
     try {
       const all = await navigator.mediaDevices.enumerateDevices();
       localDevices = all.filter((d) => d.kind === 'videoinput');
+      const savedId = String($settings.ai_camera_device_id || '').trim();
+      const savedLabel = String($settings.ai_camera_label || '').trim();
+      let idx = -1;
+      if (savedId) {
+        idx = localDevices.findIndex((d) => d.deviceId === savedId);
+      }
+      if (idx < 0 && savedLabel) {
+        idx = localDevices.findIndex((d) => d.label && d.label === savedLabel);
+      }
+      if (idx >= 0) {
+        localDeviceIdx = idx;
+      } else if (localDeviceIdx >= localDevices.length) {
+        localDeviceIdx = 0;
+      }
     } catch {}
+  }
+
+  let activeCameraLabel = $derived.by(() => {
+    const dev = localDevices[localDeviceIdx];
+    const raw = (dev?.label || $settings.ai_camera_label || '').trim();
+    if (!raw) return '';
+    // Strip trailing USB hardware VID:PID tags like "(046d:0825)" for readability
+    const clean = raw.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '').trim();
+    return clean.length > 16 ? clean.slice(0, 15) + '…' : clean;
+  });
+
+  async function persistSelectedCamera(dev: MediaDeviceInfo | undefined) {
+    if (!dev) return;
+    if (dev.deviceId && dev.deviceId !== $settings.ai_camera_device_id) {
+      await setSetting('ai_camera_device_id', dev.deviceId).catch(() => {});
+    }
+    if (dev.label && dev.label !== $settings.ai_camera_label) {
+      await setSetting('ai_camera_label', dev.label).catch(() => {});
+    }
   }
 
   async function ensureLocalCamera(specificDeviceId?: string): Promise<boolean> {
@@ -114,11 +147,25 @@
     mediaStream = null;
     cameraError = '';
     try {
-      const chosenId = specificDeviceId || localDevices[localDeviceIdx]?.deviceId;
+      await refreshLocalDevices();
+      const savedId = String($settings.ai_camera_device_id || '').trim();
+      const chosenId =
+        specificDeviceId ||
+        localDevices[localDeviceIdx]?.deviceId ||
+        (savedId && localDevices.some((d) => d.deviceId === savedId) ? savedId : '');
       const constraints: MediaStreamConstraints = chosenId
         ? { video: { deviceId: { exact: chosenId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
         : { video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }, audio: false };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch {
+        // Fallback if previously saved USB camera was unplugged
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+          audio: false,
+        });
+      }
       if (!visible || destroyed || sourceMode !== 'local') {
         stopStreamTracks(stream);
         return false;
@@ -128,7 +175,15 @@
         videoEl.srcObject = mediaStream;
         await videoEl.play().catch(() => {});
       }
+      const activeTrackId = stream.getVideoTracks()[0]?.getSettings?.().deviceId || '';
       await refreshLocalDevices();
+      if (activeTrackId) {
+        const matchedIdx = localDevices.findIndex((d) => d.deviceId === activeTrackId);
+        if (matchedIdx >= 0) {
+          localDeviceIdx = matchedIdx;
+          await persistSelectedCamera(localDevices[matchedIdx]);
+        }
+      }
       if (!visible || destroyed || sourceMode !== 'local') {
         releaseLocalCamera();
         return false;
@@ -328,7 +383,9 @@
     await refreshLocalDevices();
     if (localDevices.length <= 1) return;
     localDeviceIdx = (localDeviceIdx + 1) % localDevices.length;
-    await ensureLocalCamera(localDevices[localDeviceIdx].deviceId);
+    const nextDev = localDevices[localDeviceIdx];
+    await persistSelectedCamera(nextDev);
+    await ensureLocalCamera(nextDev.deviceId);
   }
 
   async function selectLanIp(ip: string) {
@@ -395,7 +452,7 @@
 
   async function handlePlayPause() {
     if (!hasApiKey) {
-      await windowOpenSettings();
+      await openLeftPanel('settings');
       return;
     }
     if (!sup.active) {
@@ -577,7 +634,7 @@
 
   <!-- Compact status / quick preview strip -->
   {#if !hasApiKey}
-    <button class="setup-pill" onclick={() => windowOpenSettings()}>
+    <button class="setup-pill" onclick={() => openLeftPanel('settings')}>
       尚未配置 API Key · 点击去设置
     </button>
   {:else if cameraError || sup.last_error}
@@ -590,7 +647,17 @@
           {showPreview ? '隐藏镜头' : '预览镜头'}
         </button>
         {#if localDevices.length > 1}
-          <button class="link-btn" onclick={cycleLocalCamera}>切换镜头</button>
+          <button
+            class="link-btn"
+            onclick={cycleLocalCamera}
+            title={localDevices[localDeviceIdx]?.label || '切换电脑摄像头'}
+          >
+            {activeCameraLabel ? `镜头：${activeCameraLabel}` : '切换镜头'}
+          </button>
+        {:else if activeCameraLabel}
+          <span class="cam-name-tag" title={localDevices[localDeviceIdx]?.label || activeCameraLabel}>
+            {activeCameraLabel}
+          </span>
         {/if}
       {:else if sourceMode === 'phone'}
         <button class="link-btn" onclick={() => (showQrModal = !showQrModal)}>
@@ -944,6 +1011,15 @@
   .link-btn:disabled {
     opacity: 0.5;
     cursor: default;
+  }
+
+  .cam-name-tag {
+    font-size: 0.69rem;
+    color: var(--color-foreground-darker);
+    max-width: 118px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .setup-pill {

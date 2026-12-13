@@ -293,7 +293,7 @@ function formatFetchError(err, timeoutSecs) {
   return `网络或接口错误：${msg}`;
 }
 
-async function analyzeFrame({ cameraDataUrl, apiBaseUrl, apiKey, model, studyGoal, signal }) {
+async function analyzeFrame({ cameraDataUrl, apiBaseUrl, apiKey, model, studyGoal, scheduleContext, signal }) {
   const endpoint = normalizeEndpoint(apiBaseUrl);
   if (!endpoint || !apiKey || !model) {
     throw new Error('请先在设置中填写视觉模型的 API 地址、模型名称和 API Key');
@@ -326,16 +326,25 @@ async function analyzeFrame({ cameraDataUrl, apiBaseUrl, apiKey, model, studyGoa
     windowHint += '（已附上电脑屏幕缩略图，请结合判断屏幕内容是否属于学习）';
   }
 
-  const goalLine = studyGoal ? `用户当前计划学习内容：「${studyGoal}」。` : '';
+  const contextParts = [];
+  if (scheduleContext) {
+    contextParts.push(
+      `用户 24 小时日程表当前时段安排：「${scheduleContext}」（若屏幕、网课、资料或纸笔内容与此安排一致，请明确判定为 studying，避免误判）。`
+    );
+  }
+  if (studyGoal) {
+    contextParts.push(`用户补充学习目标：「${studyGoal}」。`);
+  }
+  const goalLine = contextParts.join('\n');
 
   const systemPrompt = [
-    '你是一个严格但公正的个人学习监督助手。请根据用户摄像头画面和电脑前台信息，判断用户当前状态。',
-    '只允许返回纯 JSON，不要包含多余解释，格式为：{"state":"studying"|"distracted"|"away","reason":"不超过10个字的中文简短说明"}。',
+    '你是一个严格但公正的个人学习监督助手。请根据用户摄像头画面、电脑前台信息和当前日程安排，判断用户当前状态。',
+    '只允许返回纯 JSON，不要包含多余解释，格式为：{"state":"studying"|"distracted"|"away","reason":"不超过10个字的中文简短说明","activity":"不超过14个字的当前具体学习内容，仅studying时填写，否则为空字符串"}。',
     '判定标准：',
     '1. "away"：摄像头画面中没有人、空椅子、或人明显离开座位。',
     '2. "studying"：',
     '   - 人在座位上低头看书、写作业、做纸笔笔记（且手中没有拿手机刷屏）；',
-    '   - 人在座位上抬头看电脑屏幕，且前台窗口/屏幕内容属于学习、看网课、查资料、读论文、写文档、写代码等。',
+    '   - 人在座位上抬头看电脑屏幕，且前台窗口/屏幕内容属于学习、看网课、查资料、读论文、写文档、写代码，或与当前日程安排相符。',
     '3. "distracted"：',
     '   - 人在座位上但手里拿着/低头刷手机；',
     '   - 人趴在桌上睡觉、明显发呆玩乐；',
@@ -345,7 +354,7 @@ async function analyzeFrame({ cameraDataUrl, apiBaseUrl, apiKey, model, studyGoa
   const userContent = [
     {
       type: 'text',
-      text: `${goalLine}\n${windowHint}\n图1是摄像头画面${screenDataUrl ? '，图2是当前电脑屏幕缩略图' : ''}。请输出 JSON。`,
+      text: `${goalLine ? goalLine + '\n' : ''}${windowHint}\n图1是摄像头画面${screenDataUrl ? '，图2是当前电脑屏幕缩略图' : ''}。请输出 JSON。`,
     },
   ];
 
@@ -420,9 +429,18 @@ async function analyzeFrame({ cameraDataUrl, apiBaseUrl, apiKey, model, studyGoa
             ? '检测到分心'
             : '正在专注学习';
 
+    const activity =
+      state === 'studying' && typeof parsed.activity === 'string'
+        ? parsed.activity
+            .trim()
+            .replace(/^[「"'\u201c]+|[」"'\u201d]+$/g, '')
+            .slice(0, 14)
+        : '';
+
     return {
       state,
       reason,
+      activity,
       screenChecked: Boolean(screenDataUrl),
       activeApp: winInfo.processName || '',
     };

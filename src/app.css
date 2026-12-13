@@ -66,6 +66,7 @@ body {
   font-family: 'Mona Sans', system-ui, sans-serif;
   background-color: var(--color-background);
   color: var(--color-foreground);
+  transition: color 0.2s ease;
   user-select: none;
 }
 

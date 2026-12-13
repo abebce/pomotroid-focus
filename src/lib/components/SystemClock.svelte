@@ -3,6 +3,9 @@
   import { onMount } from 'svelte';
   import { tweened } from 'svelte/motion';
   import { cubicOut } from 'svelte/easing';
+  import { scheduleGetDay, onScheduleUpdated, type UnlistenFn } from '$lib/ipc';
+  import { leftPanelMode } from '$lib/stores/ui';
+  import type { ScheduleBlock } from '$lib/types';
 
   interface Props {
     uiScale?: number;
@@ -14,7 +17,44 @@
   const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
   let now = $state(new Date());
+  let scheduleBlocks = $state<ScheduleBlock[]>([]);
   const dashOffset = tweened(CIRCUMFERENCE, { duration: 600, easing: cubicOut });
+
+  function minToHHMM(min: number): string {
+    const c = Math.max(0, Math.min(1440, Math.round(min)));
+    if (c === 1440) return '24:00';
+    return `${String(Math.floor(c / 60)).padStart(2, '0')}:${String(c % 60).padStart(2, '0')}`;
+  }
+
+  let currentScheduleHint = $derived.by(() => {
+    const curMin = now.getHours() * 60 + now.getMinutes();
+    const active = scheduleBlocks.find((b) => curMin >= b.startMin && curMin < b.endMin);
+    if (active) {
+      const rem = Math.max(1, active.endMin - curMin);
+      const remStr = rem >= 60 ? `${Math.floor(rem / 60)}h${rem % 60 ? `${rem % 60}m` : ''}` : `${rem}分`;
+      return {
+        live: true,
+        text: `${active.title} · 剩 ${remStr}`,
+      };
+    }
+    const next = scheduleBlocks.find((b) => b.startMin > curMin);
+    if (next) {
+      return {
+        live: false,
+        text: `下段 ${minToHHMM(next.startMin)} · ${next.title}`,
+      };
+    }
+    return { live: false, text: '打开 24h 日程时间表 ›' };
+  });
+
+  async function refreshSchedule() {
+    try {
+      const res = await scheduleGetDay();
+      scheduleBlocks = res.blocks ?? [];
+    } catch {
+      // ignore
+    }
+  }
 
   let hoursStr = $derived(String(now.getHours()).padStart(2, '0'));
   let minsStr = $derived(String(now.getMinutes()).padStart(2, '0'));
@@ -31,10 +71,15 @@
   });
 
   onMount(() => {
+    refreshSchedule();
+    const unlisten: UnlistenFn = onScheduleUpdated(() => refreshSchedule());
     const id = setInterval(() => {
       now = new Date();
     }, 1000);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      unlisten();
+    };
   });
 </script>
 
@@ -77,6 +122,16 @@
         <div class="bar-fill" style="width: {hourPct}%"></div>
       </div>
       <div class="meta-remain">距下一整点还有 <strong>{remainMins}</strong> 分钟</div>
+      <button
+        type="button"
+        class="schedule-pill"
+        class:live={currentScheduleHint.live}
+        onclick={() => leftPanelMode.set('schedule')}
+        title="点击打开 24 小时日程时间表"
+      >
+        <span class="pill-dot"></span>
+        <span class="pill-text">{currentScheduleHint.text}</span>
+      </button>
     </div>
   </div>
 </div>
@@ -177,5 +232,55 @@
     border-radius: 999px;
     background: var(--color-short-round);
     transition: width 0.5s ease;
+  }
+
+  .schedule-pill {
+    margin-top: 4px;
+    max-width: 248px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--color-separator);
+    background: color-mix(in oklch, var(--color-foreground) 5%, transparent);
+    color: var(--color-foreground-darker);
+    font-size: 0.71rem;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+
+  .schedule-pill:hover {
+    color: var(--color-foreground);
+    border-color: color-mix(in oklch, var(--color-accent) 45%, transparent);
+    background: color-mix(in oklch, var(--color-accent) 12%, transparent);
+  }
+
+  .schedule-pill.live {
+    color: var(--color-foreground);
+    border-color: color-mix(in oklch, var(--color-focus-round) 45%, transparent);
+    background: color-mix(in oklch, var(--color-focus-round) 12%, transparent);
+  }
+
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--color-foreground-darker);
+    opacity: 0.55;
+  }
+
+  .schedule-pill.live .pill-dot {
+    background: var(--color-focus-round);
+    opacity: 1;
+    box-shadow: 0 0 6px var(--color-focus-round);
+  }
+
+  .pill-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

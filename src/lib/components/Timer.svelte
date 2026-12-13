@@ -126,8 +126,26 @@
       await refreshTodayFocus();
     })();
 
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat || superviseMode) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable ||
+          target.closest('button'))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      timerToggle().catch(() => {});
+    };
+    window.addEventListener('keydown', onKeydown);
+
     return () => {
       disposed = true;
+      window.removeEventListener('keydown', onKeydown);
       for (const unlisten of cleanups) unlisten();
     };
   });

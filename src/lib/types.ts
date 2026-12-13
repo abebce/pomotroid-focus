@@ -60,6 +60,11 @@ export interface Settings {
   ai_interval_secs?: number;
   ai_study_goal?: string;
   ai_camera_source?: 'local' | 'phone';
+  ai_camera_device_id?: string;
+  ai_camera_label?: string;
+  window_expanded?: boolean;
+  orb_x?: number | null;
+  orb_y?: number | null;
 }
 
 export interface PhoneCamStatus {
@@ -149,4 +154,29 @@ export interface OverviewStats {
   active_days: number;
   current_streak: number;
   longest_streak: number;
+}
+
+export interface DayDetailStats {
+  date: string;
+  secs: number;
+  rounds: number;
+  sessions: FocusSession[];
+}
+
+export type ScheduleColor = 'focus' | 'green' | 'blue' | 'amber' | 'muted';
+
+export interface ScheduleBlock {
+  id: string;
+  startMin: number; // 0..1439
+  endMin: number;   // 1..1440
+  title: string;
+  color: ScheduleColor;
+  done?: boolean;
+}
+
+export interface DaySchedulePayload {
+  date: string;
+  blocks: ScheduleBlock[];
+  isCustom: boolean;
+  hasTemplate: boolean;
 }

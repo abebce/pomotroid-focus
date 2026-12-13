@@ -6,6 +6,9 @@ import type {
   Theme,
   DetailedStats,
   OverviewStats,
+  DayDetailStats,
+  DaySchedulePayload,
+  ScheduleBlock,
   SuperviseState,
   PhoneCamStatus,
 } from '$lib/types';
@@ -40,6 +43,8 @@ export const timerStartBreak = () => invoke<TimerState>('timer_start_break');
 export const timerReset = () => invoke<void>('timer_reset');
 export const timerSetMinutes = (minutes: number) =>
   invoke<TimerState>('timer_set_minutes', { minutes });
+export const timerStartWithTask = (minutes: number, note: string) =>
+  invoke<TimerState>('timer_start_with_task', { minutes, note });
 export const getTimerState = () => invoke<TimerState>('timer_get_state');
 
 // --- Settings commands ---
@@ -74,7 +79,23 @@ export const windowIsMaximized = () => host().winControl<boolean>('isMaximized')
 export const windowToggleAlwaysOnTop = () => host().winControl<boolean>('toggleAlwaysOnTop');
 export const windowGetAlwaysOnTop = () => host().winControl<boolean>('getAlwaysOnTop');
 export const windowOpenSettings = () => host().winControl<void>('openSettings');
+export const windowGetExpanded = () => host().winControl<boolean>('getExpanded');
+export const windowPrepareExpand = () => host().winControl<boolean>('prepareExpand');
+export const windowCommitCollapse = () => host().winControl<boolean>('commitCollapse');
+export const windowSetExpanded = (expanded: boolean) =>
+  host().winControl<boolean>('setExpanded', expanded);
+export const windowToggleExpanded = () => host().winControl<boolean>('toggleExpanded');
+export const windowEnterOrb = () => host().winControl<void>('enterOrb');
+export const windowExitOrb = () => host().winControl<void>('exitOrb');
 export const onWindowResized = (cb: () => void): UnlistenFn => listen<void>('window:resized', cb);
+export const onWindowExpanded = (
+  cb: (payload: { expanded: boolean; animating?: boolean }) => void
+): UnlistenFn => listen<{ expanded: boolean; animating?: boolean }>('window:expanded', cb);
+export const onOrbHover = (cb: (payload: { hovered: boolean }) => void): UnlistenFn =>
+  listen<{ hovered: boolean }>('orb:hover', cb);
+export const onOrbAppear = (cb: () => void): UnlistenFn => listen<void>('orb:appear', cb);
+export const onUiOpenPanel = (cb: (payload: { mode: string }) => void): UnlistenFn =>
+  listen<{ mode: string }>('ui:open-panel', cb);
 
 // --- Sessions & Stats commands ---
 
@@ -83,6 +104,35 @@ export const sessionUpdateNote = (start: number, note: string, date?: string) =>
   invoke<{ ok: boolean }>('session_update_note', { start, note, date });
 export const statsGetDetailed = () => invoke<DetailedStats>('stats_get_detailed');
 export const statsGetOverview = () => invoke<OverviewStats>('stats_get_overview');
+export const statsGetDayDetail = (date: string) =>
+  invoke<DayDetailStats>('stats_get_day_detail', { date });
+
+// --- 24h Daily Schedule commands ---
+
+export const scheduleGetDay = (date?: string) =>
+  invoke<DaySchedulePayload>('schedule_get_day', { date });
+export const scheduleSaveDay = (
+  date: string,
+  blocks: ScheduleBlock[],
+  saveAsTemplate = false
+) => {
+  // Always strip Svelte 5 $state proxies into plain objects before crossing Electron structured-clone IPC
+  const plainBlocks = blocks.map((b) => ({
+    id: String(b.id),
+    startMin: Number(b.startMin),
+    endMin: Number(b.endMin),
+    title: String(b.title),
+    color: b.color,
+    done: Boolean(b.done),
+  }));
+  return invoke<DaySchedulePayload>('schedule_save_day', {
+    date,
+    blocks: plainBlocks,
+    saveAsTemplate: Boolean(saveAsTemplate),
+  });
+};
+export const scheduleResetToTemplate = (date: string) =>
+  invoke<DaySchedulePayload>('schedule_reset_to_template', { date });
 
 // --- AI Supervision commands ---
 
@@ -146,3 +196,6 @@ export const onSuperviseState = (cb: (state: SuperviseState) => void): UnlistenF
 
 export const onPhoneCamStatus = (cb: (status: PhoneCamStatus) => void): UnlistenFn =>
   listen<PhoneCamStatus>('phonecam:status', cb);
+
+export const onScheduleUpdated = (cb: (payload: { date: string }) => void): UnlistenFn =>
+  listen<{ date: string }>('schedule:updated', cb);

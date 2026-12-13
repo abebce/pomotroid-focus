@@ -1,6 +1,8 @@
 <script lang="ts">
   // Focus statistics overlay covering the left system-clock pane cleanly (Today / Week / Total).
   import { onMount } from 'svelte';
+  import { fly } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
   import {
     statsGetDetailed,
     statsGetOverview,
@@ -46,7 +48,11 @@
   });
 </script>
 
-<div class="stats-overlay">
+<div
+  class="stats-overlay"
+  in:fly={{ y: 12, duration: 200, easing: cubicOut }}
+  out:fly={{ y: 10, duration: 150, easing: cubicOut }}
+>
   <div class="tabs-bar">
     <div class="tabs">
       <button class="tab" class:active={activeTab === 'today'} onclick={() => (activeTab = 'today')}
@@ -110,8 +116,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    animation: app-fade-in 0.16s ease both;
     z-index: 10;
+    transition: background-color 0.24s ease;
   }
 
   .tabs-bar {
